@@ -13,6 +13,7 @@ const FILES = [
   ['skills/group-admin/SKILL.md', 'skills/group-admin/SKILL.md'],
   ['skills/message-sender/SKILL.md', 'skills/message-sender/SKILL.md'],
   ['skills/steam-data/SKILL.md', 'skills/steam-data/SKILL.md'],
+  ['skills/ttc-data/SKILL.md', 'skills/ttc-data/SKILL.md'],
 ]
 
 function isManaged(file) {

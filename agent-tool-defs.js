@@ -1,4 +1,6 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
+import path from 'node:path'
 import database, {
   getScriptList,
   isSetIndexResultEmpty,
@@ -13,6 +15,7 @@ import SpeechAnalytics from './model/speechAnalytics.js'
 import SteamPlayRecords from './model/steamPlayRecords.js'
 import SteamQuery from './model/steamQuery.js'
 import SteamUser from './model/steamUser.js'
+import TTCQuery from './model/ttcQuery.js'
 import biliApiTools from './bili-api.js'
 import biliWatchTool from './bili-watch-tool.js'
 
@@ -676,6 +679,132 @@ function steamWishlistText (data) {
   return lines.join('\n')
 }
 
+/**
+ * render_html/read_file can only read the LLM plugin's /work attachment store.
+ * Copy a plugin icon there and return the permitted sandbox path.
+ */
+function exposeIconToLlmStore (iconPath, ctx) {
+  const scope = String(ctx?.turn?.imageScope || '')
+  if (!/^[a-f0-9]{10}$/.test(scope) || !iconPath || !fs.existsSync(iconPath)) return ''
+  try {
+    const buffer = fs.readFileSync(iconPath)
+    const hash = crypto.createHash('sha1').update(buffer).digest('hex')
+    const name = `image-${hash}.png`
+    const sandboxPath = `/work/attachments/${scope}/${name}`
+    const dataRoot = path.resolve(process.cwd(), process.env.YZ_LLM_DATA_DIR || 'data/Yunzai-LLM-Plugin')
+    const dir = path.join(dataRoot, 'images', scope)
+    fs.mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, name)
+    if (!fs.existsSync(file)) fs.writeFileSync(file, buffer)
+    const indexPath = path.join(dir, 'index.json')
+    let entries = []
+    try {
+      const value = JSON.parse(fs.readFileSync(indexPath, 'utf8'))
+      if (Array.isArray(value)) entries = value
+    } catch {}
+    entries = entries.filter(item => item?.path !== sandboxPath)
+    entries.push({ name, path: sandboxPath, mime: 'image/png', bytes: buffer.length, at: Date.now() })
+    fs.writeFileSync(indexPath, JSON.stringify(entries))
+    return sandboxPath
+  } catch {
+    return ''
+  }
+}
+
+function ttcItemText (data) {
+  const lines = [`TTC 物品搜索「${data.query}」：共 ${data.total} 条`]
+  if (!data.items.length) return [...lines, '', '没有匹配的可交易物品。'].join('\n')
+  for (const item of data.items) {
+    lines.push(
+      `【${item.itemId}】${item.name}${item.exact ? '（精确匹配）' : ''}`,
+      ...(item.iconPath ? [`  图标：${item.iconPath}`] : []),
+      ...(item.iconAttachment ? [`  卡片可用图标：${item.iconAttachment}`] : [])
+    )
+  }
+  return lines.join('\n')
+}
+
+function ttcPriceText (data) {
+  const lines = [
+    `TTC 价格 · ${data.server} · 数据时间：${data.dataTimestamp || '未知'}`,
+    ...(data.stale ? [`⚠ 价格表已过旧（约 ${data.ageHours} 小时），应先调用 esocn_ttc_update_price（${data.serverCode}），再重新查询价格。`] : ['价格表更新时间在 2 天内。'])
+  ]
+  for (const item of data.results) {
+    lines.push('', `【${item.itemId}】${item.itemName}（${item.variants.length} 种价格）`)
+    for (const price of item.variants.slice(0, 10)) {
+      lines.push(
+        `${price.quality || '未知'}｜${price.level || '未知'}｜${price.trait || '未知'}`,
+        `最低 ${price.low ?? '无'}｜最高 ${price.high ?? '无'}｜平均 ${price.average ?? '无'}｜成交均价 ${price.salesAverage ?? '无'}｜建议 ${price.suggested ?? '无'}`,
+        `在售 ${price.listingCount ?? 0}｜在售总数 ${price.totalItems ?? 0}｜近期成交 ${price.salesTotal ?? 0}（${price.salesCount ?? 0} 条）`
+      )
+    }
+    if (item.variants.length > 10) lines.push(`…另有 ${item.variants.length - 10} 种价格未展示`)
+  }
+  return lines.join('\n')
+}
+
+function ttcHotItemsText (data) {
+  const lines = [
+    `TTC 热销商品 · ${data.server} · 数据时间：${data.dataTimestamp || '未知'}`,
+    ...(data.stale ? [`⚠ 价格表已过旧（约 ${data.ageHours} 小时），应先调用 esocn_ttc_update_price（${data.serverCode}），再重新查询热销榜。`] : ['价格表更新时间在 2 天内。']),
+    `共 ${data.total} 个候选物品，展示 ${data.items.length} 个`
+  ]
+  for (const [index, item] of data.items.entries()) {
+    lines.push(
+      `${index + 1}. ${item.itemName}（Item ID ${item.itemId}）`,
+      `  成交均价 ${item.salesAverage ?? '无'}｜成交总量 ${item.salesTotal ?? 0}｜估算成交额 ${Math.round(item.estimatedTurnover || 0)}`,
+      `  最低 ${item.low ?? '无'}｜平均 ${item.average ?? '无'}｜建议 ${item.suggested ?? '无'}｜在售 ${item.listingCount ?? 0}`,
+      `  图标：${item.iconPath}`,
+      ...(item.iconAttachment ? [`  卡片可用图标：${item.iconAttachment}`] : [])
+    )
+  }
+  return lines.join('\n')
+}
+
+function ttcUpdateText (data) {
+  const lines = ['TTC 价格表更新成功']
+  for (const item of data.results) {
+    lines.push(`${item.server}（${item.serverCode}）：${item.updateTimestamp || '时间未知'}，当前已是最新缓存`)
+  }
+  lines.push('可以继续查询价格或热销商品。')
+  return lines.join('\n')
+}
+
+function ttcGuildTradersText (data) {
+  const lines = [`TTC 公会商人位置${data.timestamp ? ` · 缓存时间：${data.timestamp}` : ''}`]
+  if (!data.available) {
+    lines.push('', '尚无本地位置缓存。请先执行 #更新拍卖行位置。')
+    if (data.expectedGuilds?.length) lines.push(`固定查询公会：${data.expectedGuilds.join('、')}`)
+    return lines.join('\n')
+  }
+  if (!data.guilds.length) return [...lines, '', '没有匹配的公会位置。'].join('\n')
+  for (const item of data.guilds) {
+    lines.push(
+      `${item.guild}：${item.locationCN && item.locationEN ? `${item.locationCN}<${item.locationEN}>` : item.location}`,
+      `  最后看见：${item.lastSeen || item.timestamp || '未知'}`
+    )
+  }
+  return lines.join('\n')
+}
+
+function ttcListingsText (data) {
+  const lines = [
+    `TTC 实时在售 · ${data.server} · ${data.query}`,
+    `第 ${data.page}/${data.totalPages} 页，共 ${data.records.length} 条`
+  ]
+  if (!data.records.length) return [...lines, '', '没有符合条件的交易。'].join('\n')
+  for (const item of data.records) {
+    lines.push(
+      `${item.item}${item.level ? ` Lv${item.level}` : ''}｜${item.trait || '无特质'}`,
+      `  ${item.guild || '未知公会'} @ ${item.location || '未知位置'}｜卖家 ${item.player || '未知'}`,
+      `  单价 ${item.unitPrice || '未知'}｜数量 ${item.amount || '未知'}｜总价 ${item.totalPrice || '未知'}｜${item.lastSeen || '未知时间'}`,
+      ...(item.icon ? [`  图标：${item.icon}`] : [])
+    )
+  }
+  if (data.page < data.totalPages) lines.push('', `下一页 page=${data.page + 1}`)
+  return lines.join('\n')
+}
+
 function resolveSpeechGroup (args = {}, ctx = {}) {
   const current = String(ctx.e?.group_id || '').trim()
   const groupId = String(args.group || current).trim()
@@ -1080,6 +1209,63 @@ const TOOLS = [
       pageSize: { type: 'number', description: '默认30，最多200' }
     }
   }, async (args, ctx) => steamWishlistText(await SteamQuery.wishlist(args, ctx))),
+  define('esocn_ttc_search_item', '搜索 TTC 可交易物品，返回物品名称、Item ID 和已知的本地图标路径。价格或实时交易查询前可先用它确认 Item ID。', {
+    type: 'object',
+    required: ['query'],
+    properties: {
+      query: { type: 'string', description: '物品中文名、英文名关键词或 Item ID' },
+      limit: { type: 'number', description: '最多返回几条，默认30，最多100' }
+    }
+  }, async (args, ctx) => {
+    const data = await TTCQuery.searchItem(args.query, args.limit)
+    for (const item of data.items) {
+      item.iconAttachment = exposeIconToLlmStore(item.iconPath, ctx)
+    }
+    return ttcItemText(data)
+  }),
+  define('esocn_ttc_price', '查询 TTC 价格统计，返回最低价、最高价、平均价、成交均价、建议价、在售数量、近成交数量和全部品质/等级/特质价格变体。', {
+    type: 'object',
+    required: ['item'],
+    properties: {
+      item: { type: 'string', description: '物品名称或 TTC Item ID' },
+      server: { type: 'string', enum: ['NA', 'EU', '美服', '欧服'], description: '默认插件设置的服务器' }
+    }
+  }, async args => ttcPriceText(await TTCQuery.price(args.item, args.server))),
+  define('esocn_ttc_hot_items', '查询 TTC 热销商品榜，按近期成交均价乘近期成交总数排序，返回排名、Item ID、价格、成交量、估算成交额和图标路径。', {
+    type: 'object',
+    properties: {
+      server: { type: 'string', enum: ['NA', 'EU', '美服', '欧服'], description: '默认插件设置的服务器' },
+      limit: { type: 'number', description: '默认30，最多返回全部63项' }
+    }
+  }, async (args, ctx) => {
+    const data = await TTCQuery.hotItems(args.server, args.limit)
+    for (const item of data.items) {
+      item.iconAttachment = exposeIconToLlmStore(item.iconPath, ctx)
+    }
+    return ttcHotItemsText(data)
+  }),
+  define('esocn_ttc_update_price', '更新 TTC 美服、欧服或两者的价格表。任何对话都可调用；若现有价格表超过2天，会先回复“价格表过旧，正在更新”，下载解析完成后可重新查询价格。', {
+    type: 'object',
+    properties: {
+      server: { type: 'string', enum: ['NA', 'EU', '美服', '欧服', 'BOTH', '全部'], description: '默认当前默认服务器；BOTH/全部表示同时更新美服和欧服' }
+    }
+  }, async (args, ctx) => ttcUpdateText(await TTCQuery.update(args.server, ctx))),
+  define('esocn_ttc_guild_trader', '查询 TTC 公会商人位置缓存，可按公会名筛选，返回位置、最后看见时间和缓存时间。', {
+    type: 'object',
+    properties: {
+      guild: { type: 'string', description: '可选，公会名关键词；省略返回全部缓存公会' }
+    }
+  }, async args => ttcGuildTradersText(await TTCQuery.guildTraders(args.guild))),
+  define('esocn_ttc_listings', '实时查询 TTC 当前在售交易，返回物品、等级、特质、卖家、公会、位置、单价、数量、总价、最后看见时间和物品图标。', {
+    type: 'object',
+    required: ['item'],
+    properties: {
+      item: { type: 'string', description: '物品名称或 Item ID' },
+      server: { type: 'string', enum: ['NA', 'EU', '美服', '欧服'], description: '默认插件设置的服务器' },
+      quality: { type: 'string', description: '品质：普通/优良/上乘/史诗/传说或0-4' },
+      page: { type: 'number', description: '默认第1页' }
+    }
+  }, async args => ttcListingsText(await TTCQuery.listings(args))),
   define('esocn_steam_play_history', '查询当前群友过去一年内每一次 Steam 游玩会话的北京时间开始时间、结束时间和时长，并标明游戏名与 AppID。记录保留一年、包含所有 Steam 游戏；支持按群、成员、游戏、AppID、时间范围和分页筛选。', {
     type: 'object',
     properties: {
