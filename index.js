@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import plugin from '../../lib/plugins/plugin.js'
 import { ensureYunzaiLlmIntegration } from './agent-integration.js'
 
 const llmIntegration = ensureYunzaiLlmIntegration()
@@ -49,6 +50,13 @@ for (let i in files) {
     logger.error(ret[i].reason)
     continue
   }
-  apps[name] = ret[i].value[Object.keys(ret[i].value)[0]]
+  const pluginClass = Object.values(ret[i].value).find(
+    value => typeof value === 'function' && value.prototype instanceof plugin
+  )
+  if (!pluginClass) {
+    logger.error(`载入插件错误： ${logger.red(name)} 未导出 plugin 类`)
+    continue
+  }
+  apps[name] = pluginClass
 }
 export { apps }
