@@ -17,7 +17,7 @@ const FETCH_TIMEOUT_MS = 8 * 1000
 const FORCE_OFFICIAL_STATUS_FALLBACK = process.env.ESO_STATUS_FORCE_OFFICIAL_FALLBACK === '1'
 
 const UESP_SERVER_STATUS_URL = 'https://esolog.uesp.net/getEsoServerStatus.php'
-const OFFICIAL_MAINTENANCE_API = 'https://forums.elderscrollsonline.com/api/v2/discussions?categoryID=180&limit=5&sort=-dateInserted'
+const ESOCN_MAINTENANCE_API = 'https://api.esocn.com.cn/api/maintenance'
 const OFFICIAL_SERVICE_ALERTS_URL = 'https://help.elderscrollsonline.com/app/answers/detail/a_id/4320'
 const MAINTENANCE_MAX_AGE_DAYS = 45
 
@@ -395,37 +395,37 @@ function isRecentMaintenance(value) {
     return time.isValid() && moment().diff(time, 'days') <= MAINTENANCE_MAX_AGE_DAYS;
 }
 
-async function fetchOfficialForumMaintenance() {
-    const response = await fetchOfficialWithRetry(OFFICIAL_MAINTENANCE_API, {
+async function fetchEsocnMaintenance() {
+    const response = await fetchOfficialWithRetry(ESOCN_MAINTENANCE_API, {
         headers: {
             'User-Agent': DEFAULT_USER_AGENT,
             'Accept': 'application/json'
         }
     });
     if (!response || !response.ok) {
-        throw new Error(`官方论坛接口 HTTP ${response ? response.status : 'unknown'}`);
+        throw new Error(`ESOCN 维护公告接口 HTTP ${response ? response.status : 'unknown'}`);
     }
 
-    const discussions = await response.json();
-    if (!Array.isArray(discussions)) throw new Error('官方论坛接口返回格式无效');
+    const payload = await response.json();
+    const data = payload?.data;
+    if (!payload?.success || !data || !String(data.Raw || '').trim()) {
+        throw new Error('ESOCN 维护公告接口返回格式无效');
+    }
 
-    const article = discussions.find(item =>
-        item &&
-        Number(item.categoryID) === 180 &&
-        item.name &&
-        item.body &&
-        isRecentMaintenance(item.dateInserted)
-    );
-    if (!article) return null;
+    const scrapedAt = String(data.ScrapeTime || '').trim();
+    if (scrapedAt && !isRecentMaintenance(scrapedAt)) {
+        logger.warn('[ESO:服务器状态] ESOCN 维护公告数据可能已过期：' + scrapedAt);
+    }
 
     return {
-        kind: 'maintenance',
-        dateInserted: article.dateInserted,
-        title: String(article.name).trim(),
-        paragraphs: htmlFragmentToParagraphs(article.body),
-        publishedAt: formatUtcTime(article.dateInserted),
-        author: article.insertUser?.name || 'ESO 官方论坛',
-        sourceUrl: article.url || article.canonicalUrl || ''
+        kind: 'esocn-maintenance',
+        dateInserted: scrapedAt,
+        title: String(data.Header || '本周服务器维护信息').trim(),
+        paragraphs: htmlFragmentToParagraphs(String(data.Raw)),
+        publishedAt: formatUtcTime(scrapedAt),
+        timeLabel: '数据更新时间',
+        author: 'ESOCN',
+        sourceUrl: ESOCN_MAINTENANCE_API
     };
 }
 
@@ -532,13 +532,13 @@ async function fetchOfficialServiceAlerts() {
     };
 }
 
-async function fetchForumMaintenanceSafe() {
+async function fetchEsocnMaintenanceSafe() {
     try {
-        const article = await fetchOfficialForumMaintenance();
+        const article = await fetchEsocnMaintenance();
         if (article) return article;
-        logger.warn('[ESO:服务器状态] 官方论坛没有近期维护公告');
+        logger.warn('[ESO:服务器状态] ESOCN 没有返回维护公告');
     } catch (error) {
-        logger.warn('[ESO:服务器状态] 获取官方论坛维护公告失败: ' + (error?.message || error));
+        logger.warn('[ESO:服务器状态] 获取 ESOCN 维护公告失败: ' + (error?.message || error));
     }
     return null;
 }
@@ -934,6 +934,15 @@ function buildMaintenanceInfo(article) {
         return ['Maintenance information unavailable'];
     }
 
+    if (article.kind === 'esocn-maintenance') {
+        const lines = [];
+        if (article.title) lines.push(article.title);
+        const paragraphs = (article.paragraphs || []).filter(Boolean);
+        const rawStart = /^Maintenance for the week/i.test(paragraphs[0] || '') ? 1 : 0;
+        lines.push(...paragraphs.slice(rawStart));
+        return lines;
+    }
+
     const rawText = (article.paragraphs || []).join('\n').trim();
     let parsed = {};
     try {
@@ -969,7 +978,7 @@ function buildDataSourceLabel() {
     else if (statusSource === 'official') sources.push('ESO Service Alerts');
     else sources.push('服务器状态不可用');
 
-    if (maintenanceArticle?.kind === 'maintenance') sources.push('ESO 官方论坛');
+    if (maintenanceArticle?.kind === 'esocn-maintenance') sources.push('ESOCN');
     else if (maintenanceArticle?.kind === 'service-alert') sources.push('ESO Service Alerts');
     else sources.push('维护公告不可用');
 
@@ -1178,6 +1187,7 @@ export class serverStatus extends plugin {
     serverData.serverData[1].msg = buildMaintenanceInfo(maintenanceArticle)
     serverData.serverData[1].dataSource = buildDataSourceLabel()
     serverData.serverData[1].announcementPublishedAt = maintenanceArticle?.publishedAt || '未知'
+    serverData.serverData[1].announcementTimeLabel = maintenanceArticle?.timeLabel || '公告发布时间'
 //logger.info('[ESO:服务器状态] sendStatus 准备生成服务器状态信息');
 //logger.info(`[ESO:服务器状态] sendStatus 当前status对象状态:`);
 //logger.info(JSON.stringify({
@@ -1276,17 +1286,17 @@ export class serverStatus extends plugin {
   }
 
   /**
-   * 使用 UESP 和 ESO 官方来源更新；UESP 不可用时由官方 Service Alerts 兜底
+   * 实时状态使用 UESP，维护公告使用 ESOCN；两者失败时由官方 Service Alerts 兜底
    */
   async updateESOStatus() {
-    const [serverStatusData, forumArticle] = await Promise.all([
+    const [serverStatusData, esocnMaintenance] = await Promise.all([
       fetchServerStatusRaw(),
-      fetchForumMaintenanceSafe()
+      fetchEsocnMaintenanceSafe()
     ])
-    const serviceAlerts = !serverStatusData || !forumArticle
+    const serviceAlerts = !serverStatusData || !esocnMaintenance
       ? await fetchServiceAlertsSafe()
       : null
-    maintenanceArticle = forumArticle || serviceAlerts?.article || null
+    maintenanceArticle = esocnMaintenance || serviceAlerts?.article || null
 
     if (serverStatusData) {
       statusSource = 'uesp'
@@ -1368,6 +1378,8 @@ export async function getServerStatusText () {
   ]
   const maintenance = buildMaintenanceInfo(maintenanceArticle)
   if (maintenance.length) lines.push('', '维护信息', ...maintenance)
-  if (maintenanceArticle?.publishedAt) lines.push(`公告发布时间：${maintenanceArticle.publishedAt}`)
+  if (maintenanceArticle?.publishedAt) {
+    lines.push(`${maintenanceArticle.timeLabel || '公告发布时间'}：${maintenanceArticle.publishedAt}`)
+  }
   return lines.join('\n')
 }
