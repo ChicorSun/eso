@@ -106,7 +106,9 @@ function convertUTCtoBeijing(utcTime) {
 // 维护信息解析函数对象
 const parseMaintenanceFunctions = {
     getMaintenanceStatus(line) {
-        if (line.includes('[COMPLETE]')) {
+        if (line.includes('No maintenance')) {
+            return '[已完成]';
+        } else if (line.includes('[COMPLETE]')) {
             return '[已更新]';
         } else if (line.includes('[IN PROGRESS]')) {
             return '[维护中]';
@@ -322,7 +324,7 @@ const parseMaintenanceFunctions = {
         
         // 根据状态确定颜色
         let statusColor = '';
-        if (status.includes('已更新')) {
+        if (status.includes('已更新') || status.includes('已完成')) {
             statusColor = 'rgb(19, 217, 98)'; // 绿色
         } else if (status.includes('维护中')) {
             statusColor = 'rgb(255, 105, 180)'; // 纯红色，更亮
@@ -934,21 +936,26 @@ function buildMaintenanceInfo(article) {
         return ['Maintenance information unavailable'];
     }
 
-    if (article.kind === 'esocn-maintenance') {
-        const lines = [];
-        if (article.title) lines.push(article.title);
-        const paragraphs = (article.paragraphs || []).filter(Boolean);
-        const rawStart = /^Maintenance for the week/i.test(paragraphs[0] || '') ? 1 : 0;
-        lines.push(...paragraphs.slice(rawStart));
-        return lines;
-    }
-
     const rawText = (article.paragraphs || []).join('\n').trim();
     let parsed = {};
     try {
         parsed = processMaintenanceInfo(rawText);
     } catch (error) {
         logger.warn('[ESO:服务器状态] 解析维护信息失败: ' + (error?.message || error));
+    }
+
+    // 同一平台已有带具体时间的区域维护时，隐藏“无需维护”占位行。
+    for (const platform of ['PC', 'Mac', 'Xbox', 'PlayStation']) {
+        const platformLines = parsed[platform];
+        if (!Array.isArray(platformLines)) continue;
+        const hasScheduledRegionalMaintenance = platformLines.some(item =>
+            /(?:美服|欧服|美服和欧服)维护/.test(item?.text || '') &&
+            /北京时间/.test(item?.text || '')
+        );
+        if (!hasScheduledRegionalMaintenance) continue;
+        parsed[platform] = platformLines.filter(item =>
+            !/：无需维护$/.test(item?.text || '')
+        );
     }
 
     const lines = [];
@@ -1377,7 +1384,11 @@ export async function getServerStatusText () {
     `数据源：${buildDataSourceLabel()}`
   ]
   const maintenance = buildMaintenanceInfo(maintenanceArticle)
-  if (maintenance.length) lines.push('', '维护信息', ...maintenance)
+  if (maintenance.length) {
+    lines.push('', '维护信息', ...maintenance.map(item =>
+      typeof item === 'string' ? item : String(item?.text || '')
+    ))
+  }
   if (maintenanceArticle?.publishedAt) {
     lines.push(`${maintenanceArticle.timeLabel || '公告发布时间'}：${maintenanceArticle.publishedAt}`)
   }
