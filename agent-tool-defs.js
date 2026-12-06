@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import database, {
   getScriptList,
   isSetIndexResultEmpty,
@@ -20,6 +21,44 @@ import biliApiTools from './bili-api.js'
 import biliWatchTool from './bili-watch-tool.js'
 
 const API = 'https://api.esocn.com.cn'
+const ATLAS_MARKET_API = 'https://addon.esocn.com.cn'
+const ADDON_ALIASES_FILE = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  'integrations',
+  'yunzai-llm',
+  'data',
+  'eso-addon-aliases.json'
+)
+const ADDON_INTENT_TERMS = {
+  制作: ['craft', 'crafting', 'trait', 'style', 'recipe', 'blueprint', 'writ'],
+  制造: ['craft', 'crafting', 'trait', 'style', 'recipe', 'blueprint', 'writ'],
+  工艺: ['craft', 'crafting', 'trait', 'style', 'recipe', 'blueprint', 'writ'],
+  交易: ['trade', 'trading', 'market', 'price', 'auction', 'merchant', 'sell'],
+  买卖: ['trade', 'trading', 'market', 'price', 'auction', 'merchant', 'sell'],
+  拍卖: ['auction', 'trade', 'market', 'price', 'merchant'],
+  价格: ['price', 'pricing', 'market', 'trade', 'auction'],
+  战斗: ['combat', 'damage', 'dps', 'metric', 'alert'],
+  输出: ['damage', 'dps', 'combat', 'metric'],
+  伤害: ['damage', 'dps', 'combat', 'metric'],
+  治疗: ['heal', 'healer', 'support'],
+  坦克: ['tank', 'taunt'],
+  地图: ['map', 'pin', 'travel', 'skyshard', 'location'],
+  探索: ['map', 'pin', 'skyshard', 'location', 'exploration'],
+  传送: ['travel', 'teleport', 'beammeup'],
+  背包: ['inventory', 'item', 'bag'],
+  库存: ['inventory', 'item', 'bag'],
+  界面: ['interface', 'ui', 'hud', 'frame'],
+  美化: ['ui', 'interface', 'skin', 'theme'],
+  成就: ['achievement', 'trial', 'dungeon'],
+  副本: ['dungeon', 'trial', 'achievement'],
+  试炼: ['trial', 'raid', 'achievement'],
+  任务: ['quest', 'writ', 'daily'],
+  日常: ['daily', 'writ', 'quest'],
+  修理: ['repair', 'recharge'],
+  聊天: ['chat', 'message', 'notification'],
+  战场: ['pvp', 'cyrodiil', 'campaign'],
+  交易行: ['trade', 'market', 'price', 'auction']
+}
 
 function stripHtml (value) {
   return String(value ?? '')
@@ -43,6 +82,215 @@ function cleanQuery (value) {
     .replace(/装备名|套装名|装备|套装/g, '')
     .replace(/\s+/g, ' ')
     .trim()
+}
+
+let addonAliasCache = null
+let addonLookupCache = null
+let addonLookupExpires = 0
+const addonDetailCache = new Map()
+
+function normalizeAddonKey (value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '')
+}
+
+function loadAddonAliases () {
+  if (addonAliasCache) return addonAliasCache
+  addonAliasCache = JSON.parse(fs.readFileSync(ADDON_ALIASES_FILE, 'utf8'))
+  return addonAliasCache
+}
+
+async function atlasJson (pathname, timeout = 20000) {
+  const response = await fetch(`${ATLAS_MARKET_API}${pathname}`, {
+    headers: {
+      accept: 'application/json',
+      'user-agent': 'TRSS-ESO-Agent'
+    },
+    signal: AbortSignal.timeout(timeout)
+  })
+  if (!response.ok) throw new Error(`Atlas 插件市场 HTTP ${response.status}（${pathname}）`)
+  return response.json()
+}
+
+async function loadAddonLookup () {
+  if (addonLookupCache && Date.now() < addonLookupExpires) return addonLookupCache
+  const data = await atlasJson('/api/addons/lookup')
+  addonLookupCache = Array.isArray(data) ? data : []
+  addonLookupExpires = Date.now() + 5 * 60 * 1000
+  return addonLookupCache
+}
+
+function cleanAddonText (value, max = 6000) {
+  return String(value ?? '')
+    .replace(/\[URL=["']?([^\]"']+)["']?\]([\s\S]*?)\[\/URL\]/gi, '$2（$1）')
+    .replace(/\[youtube\]([\s\S]*?)\[\/youtube\]/gi, 'YouTube：https://www.youtube.com/watch?v=$1')
+    .replace(/\[LIST(?:=\d+)?\]/gi, '')
+    .replace(/\[\/LIST\]/gi, '')
+    .replace(/\[\*\]/g, '· ')
+    .replace(/\[\/?(?:B|I|U|S|CENTER|LEFT|RIGHT|QUOTE|CODE|SIZE(?:=[^\]]+)?|COLOR(?:=[^\]]+)?)\]/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/\r/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+    .slice(0, max)
+}
+
+function formatAddonTime (value) {
+  const time = Number(value)
+  if (!Number.isFinite(time) || time <= 0) return '未知'
+  return new Date(time).toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' })
+}
+
+function addonCompatibilityText (item) {
+  return (Array.isArray(item?.compatibility) ? item.compatibility : [])
+    .map(version => `${version?.name || '?'} ${version?.version || ''}`.trim())
+    .filter(Boolean)
+    .slice(0, 8)
+    .join('、')
+}
+
+function formatAddon (item, { detailed = false } = {}) {
+  const lines = [
+    `【${item?.name || '?'}】`,
+    `UID：${item?.uid || '?'}｜作者：${item?.author || '未知'}｜版本：${item?.version || '未知'}`,
+    `分类：${item?.cat_title_zh || item?.cat_id || '未知'}｜更新：${formatAddonTime(item?.ui_date)}`,
+    `下载：本月 ${Number(item?.download_monthly || 0).toLocaleString()}｜总计 ${Number(item?.download_total || 0).toLocaleString()}｜收藏 ${Number(item?.favorite_total || 0).toLocaleString()}`
+  ]
+  const compatibility = addonCompatibilityText(item)
+  if (compatibility) lines.push(`兼容：${compatibility}`)
+  if (Array.isArray(item?.ui_dirs) && item.ui_dirs.length) lines.push(`UIDir：${item.ui_dirs.join(', ')}`)
+  const description = cleanAddonText(item?.description, detailed ? 8000 : 650)
+  if (description) lines.push('', description)
+  if (item?.info_url) lines.push('', `详情页：${item.info_url}`)
+  if (detailed && Array.isArray(item?.image_urls) && item.image_urls.length) {
+    lines.push(`截图：${item.image_urls.slice(0, 6).join('\n')}`)
+  }
+  return lines.join('\n')
+}
+
+async function addonDetailByUid (uid) {
+  const key = String(uid)
+  const cached = addonDetailCache.get(key)
+  if (cached && Date.now() < cached.expires) return cached.data
+  const data = await atlasJson(`/api/addons/${encodeURIComponent(key)}`)
+  addonDetailCache.set(key, { data, expires: Date.now() + 10 * 60 * 1000 })
+  return data
+}
+
+async function resolveAddonMatches (query, limit = 8) {
+  const raw = String(query ?? '').trim()
+  const key = normalizeAddonKey(raw)
+  if (!key) return []
+
+  const table = loadAddonAliases()
+  const aliasUids = table?.aliases?.[key]
+  if (Array.isArray(aliasUids) && aliasUids.length) {
+    const details = await Promise.allSettled(aliasUids.map(addonDetailByUid))
+    return details.filter(item => item.status === 'fulfilled').map(item => item.value)
+  }
+
+  if (/^\d+$/.test(raw)) {
+    try {
+      return [await addonDetailByUid(raw)]
+    } catch {}
+  }
+
+  let lookup = []
+  try {
+    lookup = await loadAddonLookup()
+  } catch (err) {
+    logger.warn(`[ESO:Agent] Atlas lookup 获取失败：${err?.message || err}`)
+  }
+  const byUidir = lookup.filter(item =>
+    (item?.ui_dirs || []).some(dir => normalizeAddonKey(dir) === key)
+  )
+  if (byUidir.length) {
+    const details = await Promise.allSettled(byUidir.slice(0, limit).map(item => addonDetailByUid(item.uid)))
+    return details.filter(item => item.status === 'fulfilled').map(item => item.value)
+  }
+  const exactName = lookup.filter(item => normalizeAddonKey(item?.name) === key)
+  if (exactName.length) {
+    const details = await Promise.allSettled(exactName.slice(0, limit).map(item => addonDetailByUid(item.uid)))
+    return details.filter(item => item.status === 'fulfilled').map(item => item.value)
+  }
+
+  const page = await atlasJson(
+    `/api/addons?q=${encodeURIComponent(raw)}&page=1&page_size=${Math.max(1, Math.min(limit, 20))}&sort=downloads`
+  )
+  return Array.isArray(page?.items) ? page.items : []
+}
+
+async function addonSearchTool (args = {}) {
+  const query = String(args.query || '').trim()
+  if (!query) throw new Error('请提供插件名、常用简称或市场 UID')
+  const limit = Math.max(1, Math.min(Number(args.limit) || 8, 20))
+  const items = await resolveAddonMatches(query, limit)
+  if (!items.length) return `Atlas 插件市场没有找到「${query}」。`
+  const title = items.length > 1 && normalizeAddonKey(query).length <= 5
+    ? `「${query}」可能对应多个插件：`
+    : `Atlas 插件市场搜索结果（${items.length}）：`
+  return [title, ...items.map((item, index) => `${index + 1}. ${formatAddon(item)}`)].join('\n\n')
+}
+
+async function addonDetailTool (args = {}) {
+  const query = String(args.query || args.uid || '').trim()
+  if (!query) throw new Error('请提供插件名、常用简称或市场 UID')
+  const items = await resolveAddonMatches(query, 8)
+  if (!items.length) return `Atlas 插件市场没有找到「${query}」。`
+  if (items.length > 1) {
+    return [
+      `「${query}」对应多个候选，请提供更完整名称或 UID：`,
+      ...items.map(item => `· ${item.uid} ${item.name}（${item.author || '未知作者'}）`)
+    ].join('\n')
+  }
+  return formatAddon(items[0], { detailed: true })
+}
+
+async function addonRecommendTool (args = {}) {
+  const limit = Math.max(1, Math.min(Number(args.limit) || 6, 12))
+  const category = args.category ? Number(args.category) : null
+  const query = normalizeAddonKey(args.need)
+  const recommendations = await atlasJson('/api/recommend')
+  const selected = (Array.isArray(recommendations) ? recommendations : [])
+    .filter(item => !category || Number(item.category) === category)
+  const details = await Promise.allSettled(selected.map(item => addonDetailByUid(item.uid)))
+  let items = details.filter(item => item.status === 'fulfilled').map(item => item.value)
+  items = items.filter(item => !/\[DEPRECATED\]/i.test(item?.name || ''))
+  if (query) {
+    const intentTerms = Object.entries(ADDON_INTENT_TERMS)
+      .filter(([keyword]) => String(args.need || '').toLowerCase().includes(keyword.toLowerCase()))
+      .flatMap(([, terms]) => terms)
+      .map(normalizeAddonKey)
+    const searchTerms = [...new Set([query, ...intentTerms])]
+    const ranked = items.map(item => {
+      const name = normalizeAddonKey(item?.name)
+      const category = normalizeAddonKey(item?.cat_title_zh)
+      const description = normalizeAddonKey(cleanAddonText(item?.description, 12000))
+      let score = 0
+      for (const term of searchTerms) {
+        if (name.includes(term)) score += 20
+        if (category.includes(term)) score += 8
+        score += description.split(term).length - 1
+      }
+      return { item, score }
+    }).filter(entry => entry.score > 0)
+      .sort((a, b) =>
+        b.score - a.score ||
+        Number(b.item?.download_monthly || 0) - Number(a.item?.download_monthly || 0)
+      )
+    if (ranked.length) items = ranked.map(entry => entry.item)
+    else return `Atlas 编辑推荐中没有直接匹配「${args.need}」的插件，可改用 eso_addon_search 按名称搜索。`
+  }
+  if (!items.length) return '没有找到符合条件的推荐插件。'
+  return [
+    `Atlas 推荐插件（${Math.min(items.length, limit)}）：`,
+    ...items.slice(0, limit).map((item, index) => `${index + 1}. ${formatAddon(item)}`)
+  ].join('\n\n')
 }
 
 async function apiJson (path, options = {}) {
@@ -983,6 +1231,29 @@ const TOOLS = [
   define('esocn_community_news', '查询 ESOCN 社区新闻列表，或按 id 读取详情。', {
     type: 'object', properties: { id: { type: 'string', description: '可选社区新闻 id' } }
   }, args => communityNews(args.id)),
+  define('eso_addon_search', '查询 Atlas ESO 插件市场。支持 TTC、BUI、LAM、ADR 等常用简称，以及插件正式名、UIDir、作者或市场 UID；返回版本、作者、更新时间、下载量、兼容版本和简介。', {
+    type: 'object',
+    required: ['query'],
+    properties: {
+      query: { type: 'string', description: '插件正式名、常用简称、UIDir 或市场 UID' },
+      limit: { type: 'number', description: '最多返回几条，默认 8，最多 20' }
+    }
+  }, addonSearchTool),
+  define('eso_addon_detail', '读取 Atlas ESO 插件市场的插件详情，包括简介、版本、更新时间、下载量、收藏数、兼容版本、UIDir、详情页和截图地址。支持常用简称。', {
+    type: 'object',
+    required: ['query'],
+    properties: {
+      query: { type: 'string', description: '插件正式名、常用简称、UIDir 或市场 UID' }
+    }
+  }, addonDetailTool),
+  define('eso_addon_recommend', '读取 Atlas 插件市场的编辑推荐插件，返回版本、分类、更新时间和简介；可按推荐分类编号或需求关键词筛选。', {
+    type: 'object',
+    properties: {
+      need: { type: 'string', description: '可选需求关键词，例如交易、战斗、地图、制作、界面' },
+      category: { type: 'number', description: '可选推荐分类编号 1-6' },
+      limit: { type: 'number', description: '最多返回几条，默认 6，最多 12' }
+    }
+  }, addonRecommendTool),
   define('esocn_search_equip', '搜索 ESO 装备套装，返回类型、护甲、出处和套装效果；神话装备还会返回完整古物线索、图标地址和线索出处。', {
     type: 'object', required: ['query'], properties: { query: { type: 'string', description: '套装中英文名或简称' } }
   }, async args => {

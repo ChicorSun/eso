@@ -3,6 +3,9 @@
 name: eso-data
 description: 查询《上古卷轴OL》(ESO)数据时使用；覆盖装备套装、技能与篆刻、Buff 出处、副本、商人、配装、攻略、新闻和服务器状态
 requires_tools:
+  - eso_addon_search
+  - eso_addon_detail
+  - eso_addon_recommend
   - esocn_search_equip
   - esocn_antiquity_leads
   - esocn_search_skill
@@ -20,6 +23,9 @@ requires_tools:
 ## 查询路由
 
 - 版本或数据新旧：`esocn_version`、`esocn_data_status`
+- ESO 插件市场搜索，支持 TTC、BUI、LAM、ADR 等简称：`eso_addon_search`
+- 插件详情、功能简介、版本、兼容性、下载量：`eso_addon_detail`
+- 推荐插件：`eso_addon_recommend`
 - 服务器在线与维护：优先 `esocn_server_status`
 - 装备与套装效果：`esocn_search_equip`；神话装备会附带古物线索
 - 神话装备的古物线索、线索图标、获取地点，或按古物名反查：`esocn_antiquity_leads`
@@ -53,3 +59,5 @@ requires_tools:
 2. 有多个候选时，优先选与用户给出的完整名称、职业或版本一致的那一项；仍不确定就列出少量候选让用户确认。
 3. 不编造掉落地点、数值、脚本合法性或配装内容。
 4. 这些是只读查询工具。用户只要资料时直接回答文字；用户明确要图片时，再走 TRSS 现有命令或图片能力。
+5. 查询插件简称时优先使用 `eso_addon_search` 的内置简称解析，不要拿简称直接拼 Atlas 的 `q` 参数；`SS`、`WW`、`DR` 有多个候选时要说明歧义。
+6. 推荐插件时先结合用户玩法、定位和已表达需求，再调用 `eso_addon_recommend`；不要只按累计下载量排序。
